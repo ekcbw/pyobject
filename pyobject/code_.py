@@ -1,4 +1,5 @@
-"提供操作Python字节码的工具。Provides tools for manipulating Python native bytecode."
+"""操作Python字节码的工具。Tools for manipulating Python native bytecode.
+For the documentation, please refer to https://github.com/ekcbw/pyobject ."""
 import sys
 try:
     from importlib._bootstrap_external import MAGIC_NUMBER
@@ -26,7 +27,8 @@ class Code:
 >>> c=Code.fromfunc(f)
 >>> c.co_consts
 (None, 'Hello')
->>> c.co_consts=(None, 'Hello World!')
+>>> # c.co_consts=(None, 'Hello World!') # 原来的代码
+>>> c.co_consts=tuple(('Hello World!' if item=='Hello' else item) for item in c.co_consts) # 兼容3.14，3.14中c.consts为('Hello', None)
 >>> c.exec()
 Hello World!
 >>> 

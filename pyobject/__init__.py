@@ -5,9 +5,8 @@ import sys
 from warnings import warn
 from pprint import pprint
 
-__email__="u81430728@163.com"
 __author__="ekcbw"
-__version__="1.2.5"
+__version__="1.2.6"
 
 _ignore_names=["__builtins__","__doc__"]
 __all__=["objectname","bases","describe","desc"]
@@ -107,7 +106,7 @@ except (ImportError,SystemError):warn("Failed to import pyobject.code_.")
 try:
     from pyobj_extension import *
     __all__.extend(["convptr","py_incref","py_decref","getrealrefcount",
-                    "setrefcount","list_in"])
+                    "setrefcount","list_in","getrefcount_nogil","setrefcount_nogil"])
 except ImportError:warn("Failed to import module pyobj_extension.")
 
 def test():

@@ -4,11 +4,22 @@ import tkinter as tk
 import tkinter.ttk as ttk
 import tkinter.messagebox as msgbox
 import tkinter.simpledialog as simpledialog
-from inspect import isfunction,ismethod,isgeneratorfunction,isgenerator,iscode
+from inspect import isfunction,ismethod,isgeneratorfunction,isgenerator,iscode,ismodule
+try:
+    from types import WrapperDescriptorType,MethodWrapperType,\
+                      MethodDescriptorType,ClassMethodDescriptorType
+except ImportError: # 低于3.7的版本
+    from typing import WrapperDescriptorType,MethodWrapperType,\
+                       MethodDescriptorType
+    ClassMethodDescriptorType = type(dict.__dict__['fromkeys'])
+
 try:from pyobject import objectname,_shortrepr
 except ImportError:from __init__ import objectname,_shortrepr
 
+
 _IMAGE_PATH=os.path.join(os.path.split(__file__)[0],"images")
+SKIP=(WrapperDescriptorType, MethodWrapperType,\
+     MethodDescriptorType, ClassMethodDescriptorType)
 
 def isfunc(obj):
     # 判断一个对象是否为函数或方法
@@ -22,8 +33,8 @@ def isfunc(obj):
     else: # 3.7之前的旧版本
         ClassMethodDescriptorType=type(dict.__dict__['fromkeys'])
     func_types.append(ClassMethodDescriptorType)
-    for type in func_types:
-        if isinstance(obj,type):
+    for type_ in func_types:
+        if isinstance(obj,type_):
             return True
     return False
 def isdict(obj):
@@ -55,12 +66,12 @@ class ScrolledTreeview(ttk.Treeview):
         #self.hscroll.pack(side=tk.BOTTOM,fill=tk.X)
         self.vscroll.pack(side=tk.RIGHT,fill=tk.Y)
         ttk.Treeview.pack(self,side=tk.BOTTOM,expand=True,fill=tk.BOTH)
-    def pack(self,**options):
-        self.frame.pack(**options)
-    def grid(self,**options):
-        self.frame.grid(**options)
-    def place(self,**options):
-        self.frame.place(**options)
+    def pack(self,*args,**options):
+        self.frame.pack(*args,**options)
+    def grid(self,*args,**options):
+        self.frame.grid(*args,**options)
+    def place(self,*args,**options):
+        self.frame.place(*args,**options)
 
 class ObjectBrowser():
     title="Python Object Browser"
@@ -85,7 +96,7 @@ class ObjectBrowser():
         except tk.TclError:pass
         self.load_image()
         self.create_widgets()
-        self.browse(obj,name=name)
+        self.browse(obj,name=name,_first=True)
     def create_widgets(self):
         # 创建控件
         toolbar=tk.Frame(self.master)
@@ -108,6 +119,7 @@ class ObjectBrowser():
         self.tvw.bind("<Key-Return>",self.on_open)
         self.tvw.bind("<Key-Delete>",self.del_item)
         self.tvw.tag_configure("error",foreground="red") # 经测试, Python 3.7-3.9中无法显示颜色效果(bug?)
+        self.tvw.tag_configure("gray",foreground="gray")
         self.master.bind("<F5>",self.navigate_history) #refresh)
 
         self.functions_tag=self.tvw.insert('',index=0,text="Functions/Methods")
@@ -137,7 +149,7 @@ class ObjectBrowser():
         self.menu=tk.Menu(self.master,tearoff=False)
         self.menu.add_command(label="Open in new window",command=self.open_in_new_window,
                               state=tk.DISABLED)
-        self.menu.add_command(label="Add",command=self.new_item,state=tk.DISABLED)
+        self.menu.add_command(label="New attribute",command=self.new_item,state=tk.DISABLED)
         self.menu.add_command(label="Delete",command=self.del_item,state=tk.DISABLED)
         def on_rightclick(event):
             if len(self.tvw.selection()) <= 1:
@@ -201,12 +213,14 @@ class ObjectBrowser():
         elif isinstance(obj,type):
             return self.classes_tag
         else:return self.attributes_tag
-    def refresh(self,event=None):
-        "更新自身显示的数据。"
+    def refresh(self,event=None,_first=False): # _first: 是否为初次加载
+        # 更新自身显示的数据
         obj=self.obj
         self.master.title("{} - {}".format(self.title,objectname(obj)))
         self.label["text"]=" Path: %s  Object: %s" % (self.name, _shortrepr(obj))
         self.clear()
+        if _first and ismodule(obj):
+            self.tvw.item(self.functions_tag,open=True)
         # 添加属性
         attrs=dir(obj)
         for i in range(len(attrs)):
@@ -216,9 +230,10 @@ class ObjectBrowser():
                     object=getattr(obj,attr)
                     value=_shortrepr(object,self.MAX_VIEW_LEN)
                     image=self._get_image(object)
+                    tags=("gray",) if isinstance(object,SKIP) else () # 将部分类型设为灰色，如MethodWrapperType
                     self.tvw.insert(self._get_type(object), tk.END, #attr,
                                     text=attr, image=image,
-                                    values=(value,)) # values从第二列开始
+                                    values=(value,),tags=tags) # values从第二列开始
                 except Exception as error: # 显示错误消息
                     value='<{}: {}>'.format(type(error).__name__,str(error))
                     self.tvw.insert(self.attributes_tag, tk.END,
@@ -267,16 +282,16 @@ class ObjectBrowser():
         self.okbtn['state'] = tk.DISABLED # 由于刷新后不会再选中刷新前的数据
         self.on_select() # 重置菜单的状态 (是否可点击)
 
-    def browse(self,obj,name="obj"):
+    def browse(self,obj,name="obj",_first=False):
         "浏览一个新对象(obj)。"
         self.obj=obj # 更新self.obj及名称
         self.name=name
-        self.refresh()
+        self.refresh(_first=_first)
     def on_select(self,event=None):
         selection = self.tvw.selection()
         if len(selection) != 1:
             self.okbtn['state'] = tk.DISABLED
-            self.menu.entryconfig("Add",state=tk.DISABLED)
+            self.menu.entryconfig("New attribute",state=tk.DISABLED)
             self.editor.delete(0,tk.END)
             if len(selection) > 1:
                 self.menu.entryconfig("Open in new window",state=tk.NORMAL)
@@ -303,11 +318,11 @@ class ObjectBrowser():
                 self.editor.insert(0,value_str)
                 if parent==self.lst_tag and isinstance(self.obj,tuple):
                     self.okbtn['state'] = tk.DISABLED # 元组的属性不可编辑
-                    self.menu.entryconfig("Add",state=tk.DISABLED)
+                    self.menu.entryconfig("New attribute",state=tk.DISABLED)
                     self.menu.entryconfig("Delete",state=tk.DISABLED)
                 else:
                     self.okbtn['state'] = tk.NORMAL
-                    self.menu.entryconfig("Add",state=tk.NORMAL)
+                    self.menu.entryconfig("New attribute",state=tk.NORMAL)
                     self.menu.entryconfig("Delete",state=tk.NORMAL)
                 self.menu.entryconfig("Open in new window",state=tk.NORMAL)
             else:
@@ -315,8 +330,8 @@ class ObjectBrowser():
                 self.editor.delete(0,tk.END)
                 if selection[0]==self.lst_tag and not isinstance(self.obj,list) \
                     or selection[0]==self.dict_tag and not isinstance(self.obj,dict):
-                    self.menu.entryconfig("Add",state=tk.DISABLED)
-                else:self.menu.entryconfig("Add",state=tk.NORMAL)
+                    self.menu.entryconfig("New attribute",state=tk.DISABLED)
+                else:self.menu.entryconfig("New attribute",state=tk.NORMAL)
                 self.menu.entryconfig("Open in new window",state=tk.DISABLED)
                 self.menu.entryconfig("Delete",state=tk.DISABLED)
     def on_open(self,event=None,new_window=False):
@@ -385,7 +400,7 @@ class ObjectBrowser():
             value=simpledialog.askstring("New item","Enter value:")
             if not value:return
             setattr(self.obj,attr,eval(value))
-        self.navigate_history()
+        self.navigate_history() # 刷新
     def del_item(self,event=None):
         # 删除选中的项
         for selection in self.tvw.selection():

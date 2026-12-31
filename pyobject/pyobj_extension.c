@@ -1,5 +1,40 @@
 ﻿#include <stdint.h>
+#include <patchlevel.h>   // PY_MAJOR_VERSION / PY_MINOR_VERSION
+
+#if defined(_MSC_VER) && _MSC_VER < 1910
+/* VS2015 及更早 */
+#  include <emmintrin.h>
+#  define _mm_loadu_si64(ptr) _mm_loadl_epi64((__m128i const *)(ptr))
+#endif
+
+#if PY_MINOR_VERSION >= 12
+#  if defined(_WIN32)
+#    define PYOBJ_HAVE_INTERNAL_HEADERS 1
+#  elif defined(__has_include)
+#    if __has_include(<internal/pycore_object.h>) && __has_include(<internal/pycore_typeobject.h>)
+#      define PYOBJ_HAVE_INTERNAL_HEADERS 1
+#    endif
+#  endif
+#endif
+
+#if defined(PYOBJ_HAVE_INTERNAL_HEADERS) && !defined(_WIN32) && PY_MINOR_VERSION == 12
+#define Py_BUILD_CORE
+#define PYOBJ_EARLY_BUILD_CORE 1
+#endif
+
 #include <Python.h>
+
+#ifdef PYOBJ_HAVE_INTERNAL_HEADERS
+#ifndef PYOBJ_EARLY_BUILD_CORE
+#define Py_BUILD_CORE
+#endif
+#define Py_BUILD_CORE_MODULE
+#include <internal/pycore_object.h>        // _PyType_HasFeature()
+#include <internal/pycore_typeobject.h>    // struct type_cache
+#undef Py_BUILD_CORE_MODULE
+#undef Py_BUILD_CORE
+#endif
+#undef PYOBJ_EARLY_BUILD_CORE
 
 PyDoc_STRVAR(convptr_doc, u8"convptr(pointer) -> object"
     u8"\n"
@@ -36,6 +71,8 @@ PyDoc_STRVAR(setrefcount_nogil_doc, u8"setrefcount_nogil(obj, ref_data: tuple[in
     u8"Warning: Improper use of this function may lead to crashes.");
 PyDoc_STRVAR(get_string_intern_doc, u8"get_string_intern_dict() -> dict[str, str]\n"
     u8"Return the internal dictionary for interning strings (sys.intern()).");
+PyDoc_STRVAR(redirect_function_doc, u8"redirect_function(callable, wrapper) -> restore.\n"
+    u8"Redirect calls to callable to wrapper. Calls to callable made inside wrapper reach the original.");
 
 #if PY_MAJOR_VERSION < 3
 #error "Python 3 is required"
@@ -44,7 +81,7 @@ PyDoc_STRVAR(get_string_intern_doc, u8"get_string_intern_dict() -> dict[str, str
 #if PY_MINOR_VERSION >= 13
 #define _PY313PLUS
 #if defined(Py_GIL_DISABLED)
-// _PY313PLUS_NO_GIL: 是否启用无GIL的引用计数功能
+// _PY313PLUS_NO_GIL: 是否启用无GIL的引用计数
 #define _PY313PLUS_NO_GIL
 #endif
 
@@ -66,8 +103,8 @@ PyDoc_STRVAR(get_string_intern_doc, u8"get_string_intern_dict() -> dict[str, str
 #define _PY312PLUS /* 3.12+所有版本 */
 #endif
 
-// TODO: 临时在posix禁用python 3.12+特性
-#ifndef _WIN32
+/* 缺少 internal 头文件时禁用 3.12+ 内部特性 */
+#ifndef PYOBJ_HAVE_INTERNAL_HEADERS
 #ifdef _PY312
 #undef _PY312
 #endif
@@ -76,20 +113,48 @@ PyDoc_STRVAR(get_string_intern_doc, u8"get_string_intern_dict() -> dict[str, str
 #endif
 #endif
 
-#ifdef _PY312PLUS
-#define Py_BUILD_CORE
-#define Py_BUILD_CORE_MODULE
-#include <internal/pycore_object.h>        // _PyType_HasFeature()
-#include <internal/pycore_typeobject.h>    // struct type_cache
-#undef Py_BUILD_CORE_MODULE
-#undef Py_BUILD_CORE
+#if PY_MINOR_VERSION < 8
+typedef PyObject *(*vectorcallfunc)(PyObject *callable, PyObject *const *args,
+                                    size_t nargsf, PyObject *kwnames);
 #endif
+
+#define PYOBJ_MAX_REDIRECTS 64
+#define PYOBJ_MAX_TCALL_PATCHES 32
+
+typedef enum { PYOBJ_REDIRECT_VCALL = 1, PYOBJ_REDIRECT_TCALL = 2 } pyobj_redirect_kind;
+
+typedef struct {
+    int active;
+    int nesting;        /* 正在执行wrapper时的嵌套层数，此时调用目标callable直接调用原函数 */
+    unsigned long gen;
+    pyobj_redirect_kind kind;
+    PyObject *target;   /* 强引用，保留到槽位被复用为止 */
+    PyObject *wrapper;  /* 强引用 */
+    vectorcallfunc orig_vcall;
+    vectorcallfunc *vcall_slot;
+    int tcall_patch;    /* pyobj_tcall_patches下标，-1表示无 */
+} pyobj_redirect_entry;
+
+typedef struct {
+    PyTypeObject *tp;
+    ternaryfunc orig_call;
+    int refcount;
+} pyobj_tcall_patch;
+
+typedef struct {
+    int id;
+    unsigned long gen;
+} pyobj_redirect_handle;
+
+static pyobj_redirect_entry pyobj_redirects[PYOBJ_MAX_REDIRECTS];
+static pyobj_tcall_patch pyobj_tcall_patches[PYOBJ_MAX_TCALL_PATCHES];
+static const char *PYOBJ_HANDLE_CAPSULE = "pyobj_extension.redirect_handle";
 
 static const int REFCNT_DELTA=2; // 调用时新增的引用计数
 PyObject *convptr(PyObject *self, PyObject *args) {
     PyObject *obj = NULL;
     size_t num = 0;
-    if (!PyArg_ParseTuple(args,((sizeof(void*)==8)?"K":"k"), &num)) { // 同时兼容32和64位
+    if (!PyArg_ParseTuple(args,((sizeof(void*)==8)?"K":"k"), &num)) { // 兼容32和64位
         return NULL;
     }
 
@@ -299,18 +364,60 @@ static PyObject* get_string_intern_dict(PyObject *self, PyObject *args) {
 #ifdef _PY312
 #define managed_static_type_state static_builtin_state /* 兼容3.12 */
 #endif
+
+#ifdef _PY312PLUS
+static managed_static_type_state *
+pyobj_static_type_state(PyInterpreterState *interp, PyTypeObject *self)
+{
+    size_t raw = (size_t)self->tp_subclasses;
+    if (raw == 0) {
+        return NULL; /* 未初始化 */
+    }
+    size_t index = raw - 1;
+#ifdef _PY312
+    if (index < _Py_MAX_STATIC_BUILTIN_TYPES) {
+        static_builtin_state *state = &interp->types.builtins[index];
+        if (state->type == self) {
+            return state;
+        }
+    }
+#else
+    if (index < _Py_MAX_MANAGED_STATIC_BUILTIN_TYPES) {
+        managed_static_type_state *state =
+            &interp->types.builtins.initialized[index];
+        if (state->type == self) {
+            return state;
+        }
+    }
+    if (index < _Py_MAX_MANAGED_STATIC_EXT_TYPES) {
+        managed_static_type_state *state =
+            &interp->types.for_extensions.initialized[index];
+        if (state->type == self) {
+            return state;
+        }
+    }
+#endif
+    return NULL;
+}
+#endif
+
 PyObject **_lookup_tp_subclasses(PyTypeObject *self){ // 来自解释器的实现typeobject.c
     #ifdef _PY312PLUS
     if (self->tp_flags & _Py_TPFLAGS_STATIC_BUILTIN) {
         PyInterpreterState *interp = _PyInterpreterState_GET();
-        managed_static_type_state *state = _PyStaticType_GetState(interp, self);
-        // assert(state != NULL);
+        managed_static_type_state *state = pyobj_static_type_state(interp, self);
+        if (state == NULL) {
+            return NULL;
+        }
         return &(state->tp_subclasses);
+    }
+    #elif PY_MINOR_VERSION >= 12
+    if (!(self->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+        return NULL;
     }
     #endif
     return (PyObject **)&(self->tp_subclasses);
 }
-#define getSubclasses(cls) (*_lookup_tp_subclasses(cls))
 static PyObject* get_type_subclasses(PyObject *self, PyObject *args, PyObject *kwargs) {
     static char *kwlist[] = {"typeobj", NULL};
     PyObject *typeobj;
@@ -319,8 +426,16 @@ static PyObject* get_type_subclasses(PyObject *self, PyObject *args, PyObject *k
         return NULL;
 
     PyTypeObject *type = (PyTypeObject *)typeobj;
-    if(!getSubclasses(type)) Py_RETURN_NONE;
-    return getSubclasses(type);
+    PyObject **slot = _lookup_tp_subclasses(type);
+    if (slot == NULL) {
+        PyErr_SetString(PyExc_NotImplementedError,
+            "get_type_subclasses() cannot access static type state in this build");
+        return NULL;
+    }
+    PyObject *subclasses = *slot;
+    if(!subclasses) Py_RETURN_NONE;
+    Py_INCREF(subclasses); // 返回新引用，避免调用方释放后tp_subclasses悬空
+    return subclasses;
 }
 
 static PyObject* set_type_subclasses(PyObject *self, PyObject *args, PyObject *kwargs) {
@@ -331,12 +446,20 @@ static PyObject* set_type_subclasses(PyObject *self, PyObject *args, PyObject *k
         return NULL;
 
     PyTypeObject *type = (PyTypeObject *)typeobj;
-    if(getSubclasses(type)) Py_DECREF(getSubclasses(type));
+    PyObject **slot = _lookup_tp_subclasses(type);
+    if (slot == NULL) {
+        PyErr_SetString(PyExc_NotImplementedError,
+            "set_type_subclasses() cannot access static type state in this build");
+        return NULL;
+    }
+    PyObject *old = *slot;
     if (PyLong_Check(subclasses) && PyLong_AsLong(subclasses) == 0) {
-        getSubclasses(type) = NULL; // 传入0表示设为NULL
+        *slot = NULL; // 传入0表示设为NULL
+        Py_XDECREF(old);
     } else {
-        Py_INCREF(subclasses);
-        getSubclasses(type) = subclasses;
+        Py_INCREF(subclasses); // 先增加新引用，再减少旧引用，避免新旧对象相同时被提前释放
+        *slot = subclasses;
+        Py_XDECREF(old);
     }
     Py_RETURN_NONE;
 }
@@ -348,53 +471,280 @@ static PyObject* set_type_subclasses_by_cls(PyObject *self, PyObject *args, PyOb
         return NULL;
 
     PyTypeObject *dst = (PyTypeObject *)typeobj, *src = (PyTypeObject *)cls;
-    #ifndef _PY312
-    if(getSubclasses(src)) Py_INCREF(getSubclasses(src));
-    if(getSubclasses(dst)) Py_DECREF(getSubclasses(dst));
-    #endif
-    getSubclasses(dst) = getSubclasses(src);
+    PyObject **dst_slot = _lookup_tp_subclasses(dst);
+    PyObject **src_slot = _lookup_tp_subclasses(src);
+    if (dst_slot == NULL || src_slot == NULL) {
+        PyErr_SetString(PyExc_NotImplementedError,
+            "set_type_subclasses_by_cls() cannot access static type state in this build");
+        return NULL;
+    }
+    PyObject *new_subclasses = *src_slot;
+    Py_XINCREF(new_subclasses);
+    PyObject *old = *dst_slot;
+    *dst_slot = new_subclasses;
+    Py_XDECREF(old);
     Py_RETURN_NONE;
 }
 
-// -- 3.12+的外部符号 --
-#ifdef _PY312PLUS
-static inline size_t
-managed_static_type_index_get(PyTypeObject *self)
+#if PY_MINOR_VERSION >= 9
+#if PY_MINOR_VERSION < 11
+#include <frameobject.h> /* 3.9/3.10 的 PyFrame_GetBack 声明在 cpython/frameobject.h */
+#endif
+static PyObject *pyobj_redirect_vectorcall(PyObject *callable, PyObject *const *args,
+                                         size_t nargsf, PyObject *kwnames);
+
+static pyobj_tcall_patch *
+pyobj_find_tcall_patch(PyTypeObject *tp)
 {
-    // assert(managed_static_type_index_is_set(self));
-    /* We store a 1-based index so 0 can mean "not initialized". */
-    return (size_t)self->tp_subclasses - 1;
+    for (int i = 0; i < PYOBJ_MAX_TCALL_PATCHES; i++) {
+        if (pyobj_tcall_patches[i].tp == tp && pyobj_tcall_patches[i].refcount > 0)
+            return &pyobj_tcall_patches[i];
+    }
+    return NULL;
 }
-#ifdef _PY312
-static inline static_builtin_state *
-managed_static_type_state_get(PyInterpreterState *interp, PyTypeObject *self)
+
+static ternaryfunc
+pyobj_find_orig_tcall(PyTypeObject *tp)
 {
-    return &(interp->types.builtins[managed_static_type_index_get(self)]);
+    for (int i = 0; i < PYOBJ_MAX_TCALL_PATCHES; i++) {
+        if (pyobj_tcall_patches[i].tp == tp && pyobj_tcall_patches[i].orig_call != NULL)
+            return pyobj_tcall_patches[i].orig_call;
+    }
+    return NULL;
+}
+
+/* wrapper是否已在当前调用栈中: 用户直接调用wrapper时, 其中的目标函数调用也应直达原函数 */
+static int
+pyobj_wrapper_active(PyObject *wrapper)
+{
+    PyCodeObject *code = NULL;
+    if (wrapper == NULL) return 0;
+    if (PyFunction_Check(wrapper))
+        code = (PyCodeObject *)PyFunction_GET_CODE(wrapper);
+    else if (PyMethod_Check(wrapper) && PyFunction_Check(PyMethod_GET_FUNCTION(wrapper)))
+        code = (PyCodeObject *)PyFunction_GET_CODE(PyMethod_GET_FUNCTION(wrapper));
+    if (code == NULL) return 0; /* 非Python函数(如内建函数)无法判断, 依赖nesting计数 */
+    PyFrameObject *frame = PyEval_GetFrame();
+    Py_XINCREF(frame);
+    int found = 0;
+    while (frame != NULL) {
+        PyCodeObject *fc = PyFrame_GetCode(frame);
+        if (fc == code) {
+            Py_XDECREF(fc);
+            found = 1;
+            break;
+        }
+        Py_XDECREF(fc);
+        PyFrameObject *back = PyFrame_GetBack(frame);
+        Py_DECREF(frame);
+        frame = back;
+    }
+    Py_XDECREF(frame);
+    return found;
+}
+
+static PyObject *
+pyobj_redirect_tcall(PyObject *callable, PyObject *args, PyObject *kwargs)
+{
+    for (int i = 0; i < PYOBJ_MAX_REDIRECTS; i++) {
+        pyobj_redirect_entry *e = &pyobj_redirects[i];
+        if (e->active && e->kind == PYOBJ_REDIRECT_TCALL && e->target == callable) {
+            if (e->nesting || pyobj_wrapper_active(e->wrapper)) break; /* wrapper中调用目标函数时直接调用原函数 */
+            unsigned long gen = e->gen;
+            PyObject *res;
+            e->nesting++;
+            if (args != NULL)
+                res = PyObject_Call(e->wrapper, args, kwargs);
+            else {
+                PyObject *empty = PyTuple_New(0);
+                if (empty == NULL) {
+                    if (e->gen == gen) e->nesting--;
+                    return NULL;
+                }
+                res = PyObject_Call(e->wrapper, empty, kwargs);
+                Py_DECREF(empty);
+            }
+            if (e->gen == gen) e->nesting--; /* wrapper中可能重新hook，此时槽位已被重置 */
+            return res;
+        }
+    }
+    ternaryfunc orig = pyobj_find_orig_tcall(Py_TYPE(callable));
+    if (orig == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "pyobj_extension redirect: no original tp_call found");
+        return NULL;
+    }
+    return orig(callable, args, kwargs);
+}
+
+static PyObject *
+pyobj_redirect_vectorcall(PyObject *callable, PyObject *const *args,
+                        size_t nargsf, PyObject *kwnames)
+{
+    size_t nargs = PyVectorcall_NARGS(nargsf);
+    for (int i = 0; i < PYOBJ_MAX_REDIRECTS; i++) {
+        pyobj_redirect_entry *e = &pyobj_redirects[i];
+        if (e->active && e->kind == PYOBJ_REDIRECT_VCALL && e->target == callable) {
+            if (e->nesting || pyobj_wrapper_active(e->wrapper)) /* wrapper中调用目标函数时直接调用原函数 */
+                return e->orig_vcall(callable, args, nargsf, kwnames);
+            unsigned long gen = e->gen;
+            e->nesting++;
+            PyObject *res = PyObject_Vectorcall(e->wrapper, args, nargs, kwnames);
+            if (e->gen == gen) e->nesting--;
+            return res;
+        }
+    }
+    PyErr_SetString(PyExc_RuntimeError, "pyobj_extension redirect: no original vectorcall found");
+    return NULL;
+}
+
+static void
+pyobj_redirect_deactivate(pyobj_redirect_entry *e)
+{
+    if (!e->active) return;
+    e->active = 0;
+    if (e->kind == PYOBJ_REDIRECT_VCALL) {
+        if (e->vcall_slot != NULL && *e->vcall_slot == pyobj_redirect_vectorcall)
+            *e->vcall_slot = e->orig_vcall;
+        e->vcall_slot = NULL;
+    } else if (e->kind == PYOBJ_REDIRECT_TCALL && e->tcall_patch >= 0) {
+        pyobj_tcall_patch *p = &pyobj_tcall_patches[e->tcall_patch];
+        p->refcount--;
+        if (p->refcount <= 0) {
+            if (p->tp != NULL && p->tp->tp_call == (ternaryfunc)pyobj_redirect_tcall)
+                p->tp->tp_call = p->orig_call;
+            p->refcount = 0;
+        }
+    }
+    Py_CLEAR(e->wrapper);
+}
+
+static void
+pyobj_redirect_capsule_free(PyObject *capsule)
+{
+    pyobj_redirect_handle *h = PyCapsule_GetPointer(capsule, PYOBJ_HANDLE_CAPSULE);
+    if (h != NULL) PyMem_Free(h);
+    PyErr_Clear();
+}
+
+static pyobj_redirect_handle *
+pyobj_redirect_get_handle(PyObject *capsule)
+{
+    return (pyobj_redirect_handle *)PyCapsule_GetPointer(capsule, PYOBJ_HANDLE_CAPSULE);
+}
+
+static PyObject *
+pyobj_redirect_restore_call(PyObject *self, PyObject *ignored)
+{
+    pyobj_redirect_handle *h = pyobj_redirect_get_handle(self);
+    if (h == NULL) return NULL;
+    if (h->id >= 0 && h->id < PYOBJ_MAX_REDIRECTS) {
+        pyobj_redirect_entry *e = &pyobj_redirects[h->id];
+        if (e->active && e->gen == h->gen)
+            pyobj_redirect_deactivate(e);
+    }
+    Py_RETURN_NONE;
+}
+
+static PyMethodDef pyobj_redirect_restore_def = {
+    "restore", (PyCFunction)pyobj_redirect_restore_call, METH_NOARGS, "Remove the redirect."};
+
+static PyObject *
+redirect_function(PyObject *self, PyObject *args)
+{
+    PyObject *target, *wrapper;
+    if (!PyArg_ParseTuple(args, "OO", &target, &wrapper)) return NULL;
+    if (!PyCallable_Check(target) || !PyCallable_Check(wrapper)) {
+        PyErr_SetString(PyExc_TypeError, "Arguments of redirect_function() must be callables");
+        return NULL;
+    }
+    for (int i = 0; i < PYOBJ_MAX_REDIRECTS; i++) { /* 同一目标只保留一个活动hook */
+        if (pyobj_redirects[i].active && pyobj_redirects[i].target == target)
+            pyobj_redirect_deactivate(&pyobj_redirects[i]);
+    }
+    PyTypeObject *target_type = Py_TYPE(target);
+    vectorcallfunc orig_vcall = NULL;
+    vectorcallfunc *slot = NULL;
+    pyobj_redirect_kind kind;
+    /* 旧的hook已在上方撤销，此处读到的是真正的vectorcall指针 */
+    orig_vcall = PyVectorcall_Function(target);
+    if (orig_vcall != NULL && target_type->tp_vectorcall_offset > 0) {
+        kind = PYOBJ_REDIRECT_VCALL;
+        slot = (vectorcallfunc *)((char *)target + target_type->tp_vectorcall_offset);
+    } else {
+        kind = PYOBJ_REDIRECT_TCALL;
+    }
+    int id = -1;
+    for (int i = 0; i < PYOBJ_MAX_REDIRECTS; i++) {
+        if (!pyobj_redirects[i].active) { id = i; break; }
+    }
+    if (id < 0) {
+        PyErr_SetString(PyExc_RuntimeError, "too many redirects");
+        return NULL;
+    }
+    pyobj_redirect_entry *e = &pyobj_redirects[id];
+    Py_CLEAR(e->target);
+    Py_CLEAR(e->wrapper);
+    e->gen++;
+    e->nesting = 0;
+    e->kind = kind;
+    e->orig_vcall = NULL;
+    e->vcall_slot = NULL;
+    e->tcall_patch = -1;
+
+    pyobj_redirect_handle *h = PyMem_Malloc(sizeof(pyobj_redirect_handle));
+    if (h == NULL) return PyErr_NoMemory();
+    h->id = id;
+    h->gen = e->gen;
+    PyObject *capsule = PyCapsule_New(h, PYOBJ_HANDLE_CAPSULE, pyobj_redirect_capsule_free);
+    if (capsule == NULL) { PyMem_Free(h); return NULL; }
+    Py_INCREF(target);
+    e->target = target;
+    Py_INCREF(wrapper);
+    e->wrapper = wrapper;
+    if (kind == PYOBJ_REDIRECT_VCALL) {
+        e->orig_vcall = orig_vcall;
+        e->vcall_slot = slot;
+        *slot = pyobj_redirect_vectorcall;
+    } else {
+        pyobj_tcall_patch *p = pyobj_find_tcall_patch(target_type);
+        if (p == NULL) {
+            int pi = -1;
+            for (int i = 0; i < PYOBJ_MAX_TCALL_PATCHES; i++) {
+                if (pyobj_tcall_patches[i].refcount <= 0) { pi = i; break; }
+            }
+            if (pi < 0) {
+                Py_DECREF(capsule);
+                Py_CLEAR(e->wrapper);
+                Py_CLEAR(e->target);
+                PyErr_SetString(PyExc_RuntimeError, "too many tp_call patches");
+                return NULL;
+            }
+            p = &pyobj_tcall_patches[pi];
+            p->tp = target_type;
+            p->orig_call = target_type->tp_call;
+            p->refcount = 0;
+            target_type->tp_call = (ternaryfunc)pyobj_redirect_tcall;
+        }
+        p->refcount++;
+        e->tcall_patch = (int)(p - pyobj_tcall_patches);
+    }
+    e->active = 1;
+    PyObject *restore = PyCFunction_NewEx(&pyobj_redirect_restore_def, capsule, NULL);
+    Py_DECREF(capsule);
+    if (restore == NULL) {
+        pyobj_redirect_deactivate(e);
+        return NULL;
+    }
+    return restore;
 }
 #else
-static managed_static_type_state *
-managed_static_type_state_get(PyInterpreterState *interp, PyTypeObject *self)
+static PyObject *
+redirect_function(PyObject *self, PyObject *args)
 {
-    // It's probably a builtin type.
-    size_t index = managed_static_type_index_get(self);
-    managed_static_type_state *state =
-            &(interp->types.builtins.initialized[index]);
-    if (state->type == self) {
-        return state;
-    }
-    if (index > _Py_MAX_MANAGED_STATIC_EXT_TYPES) {
-        return state;
-    }
-    return &(interp->types.for_extensions.initialized[index]);
+    PyErr_SetString(PyExc_NotImplementedError, "redirect_function() requires Python 3.9+");
+    return NULL;
 }
 #endif
-/* For static types we store some state in an array on each interpreter. */
-managed_static_type_state *_PyStaticType_GetState(PyInterpreterState *interp, PyTypeObject *self){
-    assert(self->tp_flags & _Py_TPFLAGS_STATIC_BUILTIN);
-    return managed_static_type_state_get(interp, self);
-}
-#endif
-// ----
 
 /*
  * List of functions to add to pyobj_extension in exec_pyobj_extension().
@@ -420,6 +770,7 @@ static PyMethodDef pyobj_extension_functions[] = {
     {"set_type_subclasses_by_cls", (PyCFunction)set_type_subclasses_by_cls, METH_VARARGS | METH_KEYWORDS,
      "set_type_subclasses_by_cls(typeobj: type, cls: type)"},
     {"get_string_intern_dict", (PyCFunction)get_string_intern_dict, METH_NOARGS, get_string_intern_doc},
+    {"redirect_function", (PyCFunction)redirect_function, METH_VARARGS, redirect_function_doc },
     { NULL, NULL, 0, NULL } /* marks end of array */
 };
 
@@ -430,7 +781,7 @@ static PyMethodDef pyobj_extension_functions[] = {
 int exec_pyobj_extension(PyObject *module) {
     PyModule_AddFunctions(module, pyobj_extension_functions);
     PyModule_AddStringConstant(module, "__author__", "ekcbw");
-    PyModule_AddStringConstant(module, "__version__", "1.2.7");
+    PyModule_AddStringConstant(module, "__version__", "1.2.8");
     PyModule_AddIntConstant(module, "_REFCNT_DELTA", REFCNT_DELTA);
 
     return 0; /* success */

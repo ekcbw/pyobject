@@ -5,9 +5,28 @@ if not hasattr(ast,"unparse"): # Python 3.8及以下版本
 else:
     to_source = ast.unparse # pylint: disable=no-member
 
-__all__ = ["format_func_call","NotAssignmentError","NotAnImportError",
+__all__ = ["format_func_call","format_code","INDENT","NotAssignmentError","NotAnImportError",
            "subst_var","rename_var","trim_assign","is_unused_import",
            "optimize_import","ReprWrapper"]
+
+INDENT = 4 # 代码缩进格数
+
+def format_code(lines, indent=True):
+    # 将(code, _eval_level)序列拼接为代码文本
+    # indent=True时按_eval_level缩进，以区分外层与内层变量（内层变量每层缩进INDENT格）
+    if not indent:
+        return "\n".join(code for code,_ in lines)
+    result = []
+    for code,level in lines:
+        if not level: # 外层变量不缩进
+            result.append(code)
+        elif "\n" not in code: # 单行代码直接加缩进
+            result.append(" "*(INDENT*level)+code)
+        else: # 多行代码逐行缩进（空行不缩进）
+            pad = " "*(INDENT*level)
+            result.append("\n".join((pad+line) if line else line
+                                    for line in code.split("\n")))
+    return "\n".join(result)
 
 class ReprWrapper:
     def __init__(self,_repr):
@@ -71,6 +90,8 @@ def trim_assign(source):
     return to_source(node.value).strip()
 
 def is_unused_import(source): # 是否为孤立的调用__import__的语句
+    if "__import__" not in source: # 快速跳过非import语句，避免ast.parse
+        return False
     tree = ast.parse(source)
     if not isinstance(tree, ast.Call) \
             or not isinstance(tree.func, ast.Name) \

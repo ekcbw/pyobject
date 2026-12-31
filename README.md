@@ -324,11 +324,30 @@ Compared to the built-in Python call `obj in lst` that invokes the `==` operator
 
 Return the internal dictionary for interning strings (`sys.intern()`).
 
+**redirect_function(callable, wrapper)**:
 
-**Current `pyobject` Version**: 1.3.5.3
+Redirect the calls of `callable` to `wrapper`. Calls to `callable` made inside `wrapper` still reach the original `callable`. It returns a `restore()` function that cancels the redirection.
+
+```python
+from pyobject import redirect_function
+
+def add(a, b):
+    return a + b
+
+def new_add(*args, **kwargs):
+    print("add called with", args, kwargs)
+    return add(*args, **kwargs)
+
+restore = redirect_function(add, new_add)
+# restore()
+```
+
+
+**Current `pyobject` Version**: 1.3.6
 
 ## Change Log
 
+2027-1-1(v1.3.6): Added an indentation feature to and further optimized `pyobject.objproxy`, and improved the `pyobj_extension` module.  
 2026-7-5(v1.3.5): Added `FrameLocalsProxy` support for Python 3.13+ and high DPI support for non-Windows platforms. Improved the algorithm for `pyobject.search`.  
 2026-1-22(v1.3.4): Added `get_string_intern_dict()` to `pyobject.pyobj_extension` module (available for 3.12+).  
 2026-1-4(v1.3.3): Improved the support for Python 3.14 and `describe()` function. Adjusted the minimum supported Python version to 3.6.  

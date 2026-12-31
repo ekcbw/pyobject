@@ -356,9 +356,12 @@ class ObjectBrowser():
                 self.history_index+=1
                 self.refresh()
                 break # 跳转到新对象后，停止处理其他选中的项
-            else:browse(obj,self.verbose,path,mainloop=False, # 在新窗口中浏览
-                        multi_window=self.multi_window,refresh_history=self.refresh_history,
-                        root_obj=self.root_obj,rootobj_name=self.rootobj_name)
+            else: # 在新窗口中浏览
+                window=tk.Toplevel(self.master)
+                ObjectBrowser(window,obj,self.verbose,path,
+                              multi_window=self.multi_window,
+                              refresh_history=self.refresh_history,
+                              root_obj=self.root_obj,rootobj_name=self.rootobj_name)
     def open_in_new_window(self):
         self.on_open(new_window=True)
     def ok_click(self,event=None):
@@ -401,6 +404,7 @@ class ObjectBrowser():
         self.navigate_history() # 刷新
     def del_item(self,event=None):
         # 删除选中的项
+        indices=[]
         for selection in self.tvw.selection():
             parent=self.tvw.parent(selection)
             if not parent:continue # 如果没有父项
@@ -408,9 +412,11 @@ class ObjectBrowser():
             if parent==self.dict_tag:
                 del self.obj[eval(attr)]
             elif parent==self.lst_tag:
-                del self.obj[int(attr)]
+                indices.append(int(attr))
             else:
                 delattr(self.obj,attr)
+        for index in sorted(indices,reverse=True): # 避免索引偏移
+            del self.obj[index]
         self.refresh()
     def navigate_history(self,event=None): # 转到当前的历史记录
         obj,path = self.history[self.history_index]

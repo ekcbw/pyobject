@@ -14,7 +14,6 @@ Py_TPFLAGS_HEAPTYPE = 1 << 9
 
 TRIVIAL_TYPES = (int, float, str, bytes, bytearray, list,
                  tuple, dict, set, type(None), type(range(0)), slice)
-INDENT = 4
 NOCODE_EXPORT_ATTRS = ["__class__","__dict__"] # 不留下代码记录的导出属性
 DEFAULT_EXPORT_FUNCS = [] # 在magic_meth_chained中自动生成
 
@@ -81,6 +80,7 @@ class ObjChain:
         self.custom_export_attr_check = {}
         self.exported_vars = {} # 导出的变量的字典，键为对象的id()，值为变量名（仅用于有target_obj时）
         self.proxies = {} # 键为id()，值为ProxiedObj
+        self._proxy_cls_cache = {} # 缓存的代理类，键为类型T，见proxyCls()
         # 对于所有对象，必须导出的属性
         self.export_funcs_global = export_funcs if export_funcs is not None else []
         self.export_attrs_global = export_attrs if export_attrs is not None else []
@@ -275,27 +275,32 @@ class ObjChain:
 
     # 代码执行
     def get_code(self, start_lineno=None, end_lineno=None,
-                 _only_not_executed=False):
+                 _only_not_executed=False, indent=True):
         # 获取指定行号范围的代码段
+        # indent=True时按_eval_level缩进，以区分外层与内层变量
         if start_lineno is None:start_lineno = 0
         if end_lineno is None:end_lineno = len(self.codes)
+        if start_lineno >= end_lineno:return "" # 该范围内没有任何代码
         if _only_not_executed:
-            codes = [self.codes[i] for i in range(start_lineno, end_lineno) \
-                     if not self.code_executed[i]]
+            indexes = [i for i in range(start_lineno, end_lineno) \
+                       if not self.code_executed[i]]
             for i in range(start_lineno, end_lineno):
                 self.code_executed[i] = True
         else:
-            codes = self.codes[start_lineno:end_lineno]
-        return "\n".join(codes)
+            indexes = range(start_lineno, end_lineno)
+        return format_code(((self.codes[i], self.code_vars[i][2].get("_eval_level",0))
+                            for i in indexes), indent)
     def get_optimized_code(self, no_optimize_vars=None, remove_internal_level=1,
-                           remove_export_type=True):
+                           remove_export_type=True, indent=True):
         return optimize_code(self.codes, self.code_vars, no_optimize_vars,
-                             remove_internal_level, remove_export_type)
+                             remove_internal_level, remove_export_type,
+                             indent=indent)
     def eval_value(self,var_name=None,start_lineno=None,end_lineno=None):
         # 一次性执行未执行过的代码（仅用于没有target_obj时）
         if end_lineno is None:end_lineno = len(self.codes)
 
-        exec(self.get_code(start_lineno, end_lineno, _only_not_executed = True),
+        exec(self.get_code(start_lineno, end_lineno, _only_not_executed = True,
+                           indent = False),
              self.scope)
         if var_name is not None:
             return self.scope[var_name]
@@ -455,13 +460,16 @@ class ProxiedObj:
     # 代理其他对象的类（建议使用ObjChain的new_object和add_existing_obj方法，而不是实例化本类）
     # 如果有target_obj，则内部应使用泛型proxyCls(T)替代ProxiedObj类，
     # 避免isinstance检测返回False
-    def __init__(self,chain,name,target_obj=EMPTY_OBJ,
+    def __init__(self,chain=None,name=None,target_obj=EMPTY_OBJ,
                  _export_call=False,export_trivial_obj=False,
                  use_exported_obj=True):
         # target_obj: 要操作（代理）的目标对象，可选
         # _export_call: 当前对象的__call__是否会导出真正的结果（而不是下一个ProxiedObj）
+        # chain/name提供默认值：代理类被无chain调用而返回同类实例时，__init__会以原参数被再次调用，此时直接返回
         dct = object.__getattribute__(self,"__dict__")
         if "_ProxiedObj__chain" in dct:return # 已经初始化过
+        if chain is None or name is None:
+            raise TypeError("ProxiedObj.__init__() missing required arguments: 'chain' and 'name'")
         dct["_ProxiedObj__chain"]=chain
         dct["_ProxiedObj__name"]=name
         dct["_ProxiedObj__export_call"]=_export_call
@@ -716,12 +724,19 @@ class ProxiedObj:
     @magic_meth_chained(default_fmt=True,export=True)
     def __fspath__(self):return self.__fspath__()
 
-@functools.lru_cache(maxsize=None)
 def proxyCls(T=_EmptyTarget, chain=EMPTY_OBJ, fromvar=None):
     # 泛型，proxyCls(T)生成类型信息为T的继承自ProxiedObj的类
+    # 生成的代理类按类型T缓存在chain._proxy_cls_cache中（每个链各自缓存），避免每次代理操作都重新创建类
+    # fromvar: 类型的来源变量名，仅用于无chain实例化时生成 `varN = fromvar.__class__` 代码
     if T is EMPTY_OBJ:
         return ProxiedObj
 
+    cached = chain._proxy_cls_cache.get(T) if chain is not EMPTY_OBJ else None
+    if cached is not None:
+        cached[1][0] = fromvar # 记录最近一次调用的fromvar，保留类型来源信息
+        return cached[0]
+
+    fromvar_ref = [fromvar]
     class ProxyCls(ProxiedObj): # 创建同时从ProxiedObj与T继承的类
         # pylint: disable=unused-private-member
         __proto = T # 自身使用的原型
@@ -729,9 +744,9 @@ def proxyCls(T=_EmptyTarget, chain=EMPTY_OBJ, fromvar=None):
             _chain = args[0] if args else kw.get("chain")
             if not _isinstance(_chain,ObjChain) and chain is not EMPTY_OBJ:
                 var = chain.new_var(T.__name__)
-                if fromvar is not None:
-                    cls_ = chain.add_existing_obj(T,var,f"{var} = {fromvar}.__class__",
-                                                 [fromvar])
+                if fromvar_ref[0] is not None:
+                    cls_ = chain.add_existing_obj(T,var,
+                        f"{var} = {fromvar_ref[0]}.__class__",[fromvar_ref[0]])
                 else:
                     cls_ = chain.add_existing_obj(T,var,
                         f"# class {var}: {shortrepr(cls,repr_func=basic_repr)}")
@@ -743,6 +758,8 @@ def proxyCls(T=_EmptyTarget, chain=EMPTY_OBJ, fromvar=None):
             else:
                 return ProxiedObj.__new__(cls,*args,**kw)
 
+    if chain is not EMPTY_OBJ:
+        chain._proxy_cls_cache[T] = (ProxyCls, fromvar_ref)
     return ProxyCls
 
 

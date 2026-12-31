@@ -146,6 +146,36 @@ class TestObjChain(unittest.TestCase):
         self.assertFalse(type(obj.attr.attr) is int)
         self.assertFalse(type(obj.attr.meth()) is int)
         self.print_code(chain)
+    def test_code_indent(self): # 测试代码缩进：按_eval_level缩进以区分外层与内层变量
+        from pyobject.objproxy.utils import INDENT
+        class Cls:
+            def __init__(self):
+                self.attr = 1
+            def meth(self):
+                return self.sub()
+            def sub(self):
+                return self.attr + 1
+
+        chain = ObjChain(hook_method_call = True)
+        obj = chain.add_existing_obj(Cls(),"obj")
+        obj.meth()
+        levels = [code_var[2].get("_eval_level",0) for code_var in chain.code_vars]
+        self.assertEqual(levels, [0,0,0,1,1,2,2])
+        lines = chain.get_code().splitlines()
+        self.assertEqual(len(lines), len(chain.codes))
+        for line,raw,level in zip(lines,chain.codes,levels):
+            self.assertEqual(line, " "*(INDENT*level)+raw)
+        self.assertEqual(chain.get_code(indent=False), "\n".join(chain.codes))
+        # get_optimized_code同样按级别缩进
+        optimized = chain.get_optimized_code()
+        optimized_flat = chain.get_optimized_code(indent=False)
+        self.assertTrue(any(line.startswith(" "*INDENT) for line in optimized.splitlines()))
+        self.assertFalse(any(line.startswith(" ") for line in optimized_flat.splitlines()))
+        code_lines = lambda code: [line for line in code.splitlines()
+                                   if not line.lstrip().startswith("#")]
+        self.assertEqual(code_lines(optimized), ["obj.meth()", "    obj.sub()"])
+        self.assertEqual(code_lines(optimized_flat), ["obj.meth()", "obj.sub()"])
+        self.print_code(chain, print_optimized = True)
 
 if __name__=="__main__":
     unittest.main()

@@ -329,11 +329,30 @@ unused_var = func(temp_var)
 
 返回字符串驻留（`sys.intern()`）使用的内部字典。
 
+**redirect_function(callable, wrapper)**:
 
-**当前`pyobject`版本**: 1.3.5.3
+将`callable`的调用重定向到`wrapper`；在`wrapper`内部调用`callable`时仍会调用原来的`callable`。返回一个`restore()`函数，调用后取消重定向。
+
+```python
+from pyobject import redirect_function
+
+def add(a, b):
+    return a + b
+
+def new_add(*args, **kwargs):
+    print("add called with", args, kwargs)
+    return add(*args, **kwargs)
+
+restore = redirect_function(add, new_add)
+# restore()
+```
+
+
+**当前`pyobject`版本**: 1.3.6
 
 ## 更新日志:
 
+2027-1-1(v1.3.6):向`pyobject.objproxy`新增了代码缩进显示，进一步优化`pyobject.objproxy`的性能，修改了pyobj_extension模块。  
 2026-7-5(v1.3.5):增加了3.13+的`FrameLocalsProxy`的支持，和非windows平台的高dpi支持。改进了`pyobject.search`的算法。  
 2026-1-22(v1.3.4):向`pyobject.pyobj_extension`模块加入了`get_string_intern_dict()`函数（3.12+可用）。  
 2026-1-4(v1.3.3):改进的3.14版本支持和`describe()`函数，调整最低支持Python版本为3.6。  

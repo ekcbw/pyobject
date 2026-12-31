@@ -146,8 +146,6 @@ The code argument can be either Code or the built-in CodeType."""
         globals_ = globals_ or default
         if not locals_:locals_ = default.copy()
         return eval(self._code,globals_,locals_)
-    def copy(self):
-        return Code(self)
     def __getattr__(self,name):
         if _is_py310 and name=="co_lnotab":
             name="co_linetable" # 兼容旧版本
@@ -173,6 +171,10 @@ The code argument can be either Code or the built-in CodeType."""
         extra=[attr for attr in dir(self._code) \
             if attr not in self._args and not attr.startswith("__")] # self._code的其他属性
         return list(object.__dir__(self)) + list(self._args.keys()) + extra
+    def copy(self):
+        return Code(self)
+    def keys(self):
+        return self._args.keys()
     # 用于pickle模块保存状态
     def __getstate__(self):
         return self._args
@@ -266,7 +268,7 @@ The code argument can be either Code or the built-in CodeType."""
         "Display the disassembly of the bytecode using dis.dis()."
         dis.dis(self._code,*args,**kw)
     def decompile(self,version=None,*args,**kw):
-        "Decompile the code object to source code using uncompyle6 library."
+        "Decompile the code object to source code using uncompyle6 library. Deprecated."
         try:
             from uncompyle6.main import decompile
         except ImportError as err:

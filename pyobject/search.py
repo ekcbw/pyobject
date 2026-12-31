@@ -9,8 +9,9 @@ try:
 except ImportError: # 低于3.7的版本
     from types import ModuleType
     from typing import WrapperDescriptorType,MethodWrapperType,\
-        MethodDescriptorType,MappingProxyType
+        MethodDescriptorType
     ClassMethodDescriptorType = type(dict.__dict__["fromkeys"])
+    MappingProxyType = type(type.__dict__)
 
 __all__=["make_list","make_iter","search"]
 _skip=(WrapperDescriptorType, MethodWrapperType,\
@@ -31,9 +32,8 @@ def dir(obj):
 
 def _make_iter(start_obj,recursions,traversed,all=False,show_error=True):
     if id(start_obj) in traversed:return # 已经遍历过
-    traversed.add(id(start_obj)) # 将对象标记为已遍历
-
     if recursions<=0:return
+    traversed.add(id(start_obj)) # 将对象标记为已遍历
     for attr in dir(start_obj):
         if all or not attr.startswith("__"):
             try:
@@ -98,8 +98,10 @@ def _search(target,start_obj,recursions,traversed,search_str=False,
                 traceback.print_exc()
             continue
 
-        if target == obj: # ==是为了处理数字、字符串等对象
-            results.append(name)
+        try:
+            if target == obj: # ==是为了处理数字、字符串等对象
+                results.append(name)
+        except Exception: pass # 忽略异常
         if obj.__class__ not in _skip: # 如果不忽略
             if traversed.get(id(obj),0)>=recursions:continue
             traversed[id(obj)] = recursions
@@ -111,8 +113,10 @@ def _search(target,start_obj,recursions,traversed,search_str=False,
     if isinstance(start_obj,(list,tuple)): # 进一步搜索列表、元组项
         for i,obj in enumerate(start_obj):
             name="[%d]"%i
-            if target == obj:
-                results.append(name)
+            try:
+                if target == obj:
+                    results.append(name)
+            except Exception: pass
             if obj.__class__ not in _skip:
                 if traversed.get(id(obj),0)>=recursions:continue
                 traversed[id(obj)] = recursions
@@ -121,14 +125,16 @@ def _search(target,start_obj,recursions,traversed,search_str=False,
                 for path in result:
                     results.append(name+path)
 
-    if isinstance(start_obj,dict): # 进一步搜索字典项
+    if isinstance(start_obj,DICT_TYPES): # 进一步搜索字典项
         for key in list(start_obj.keys()): # list：字典大小可能改变
             if (search_str and isinstance(key, str) and target in key) or target == key:
                 results.append(" (dictionary key %s)"%repr(key))
             name="[%s]"%repr(key)
             obj=start_obj[key]
-            if target == obj:
-                results.append(name)
+            try:
+                if target == obj:
+                    results.append(name)
+            except Exception: pass
             if obj.__class__ not in _skip:
                 if traversed.get(id(obj),0)>=recursions:continue
                 traversed[id(obj)] = recursions
@@ -198,8 +204,8 @@ def test_calc_total_memory():
     limit = 20
     for i, (id_, size) in enumerate(sorted(
         count.items(), key=lambda item:item[1], reverse=True)):
-        print("%s - %r" % (_format_size(size), types[id_]))
         if i >= limit: break
+        print("%s - %r" % (_format_size(size), types[id_]))
 
 if __name__=="__main__":
     test_search()

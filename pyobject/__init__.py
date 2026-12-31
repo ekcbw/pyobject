@@ -13,7 +13,7 @@ except ImportError: # 低于3.7的版本
                        MethodDescriptorType
     ClassMethodDescriptorType = type(dict.__dict__["fromkeys"])
 
-__version__="1.3.5.3"
+__version__="1.3.6"
 
 __all__=["objectname","bases","describe","desc"]
 _always_ignored_names=["__builtins__"]
@@ -43,14 +43,15 @@ def objectname(obj):
         return obj.__name__
     return "{}.{}".format(obj.__module__,obj.__name__)
 
-def bases(obj,level=0,tab=4):
+def bases(obj,level=0,tab=4,file=None):
     # 打印对象的基类
+    if file is None:file=sys.stdout
     if not obj.__class__==type:obj=obj.__class__
     if obj.__bases__:
-        if level:print(' '*(level*tab),end='')
-        print(*obj.__bases__,sep=',')
+        if level:print(' '*(level*tab),end='',file=file)
+        print(*obj.__bases__,sep=',',file=file)
         for cls in obj.__bases__:
-            bases(cls,level,tab)
+            bases(cls,level,tab,file)
 
 _trans_table=str.maketrans("\n\t","  ") # 替换特殊字符为空格
 def shortrepr(obj,maxlength=None,repr_func=None):
@@ -75,7 +76,7 @@ file: A file-like object for printing output.
     if file is None:file=sys.stdout
     if level==maxlevel:
         result=repr(obj)
-        if result.startswith('[') or result.startswith('{'):pprint(result)
+        if result.startswith('[') or result.startswith('{'):pprint(obj,stream=file)
         else:print(result,file=file)
     elif level>maxlevel:
         raise ValueError("level is larger than maxlevel")
@@ -84,22 +85,25 @@ file: A file-like object for printing output.
         if isinstance(obj, type):
             print(' '*tab*(level+1),end='',file=file)
             print("Base classes of the object:",file=file)
-            bases(obj,level+1,tab)
+            bases(obj,level+1,tab,file)
             print(file=file)
         if verbose or type(obj) not in BASIC_TYPES or level == 0: # 基本类型（不包括子类）不在第一层时不展示属性
             for attr in dir(obj):
                 if verbose or not attr.startswith("_"):
-                    print(' '*tab*(level+1),end='',file=file)
                     try:
                         value = getattr(obj,attr)
                     except AttributeError:
-                        print(attr+": <AttributeError!>",file=file)
+                        print(' '*tab*(level+1)+attr+": <AttributeError!>",file=file)
                         continue
                     if ignore_funcs and isfunc(value):
                         continue
-                    print(attr+": ",end='',file=file)
-                    if attr in _always_ignored_names:
-                        describe(value,level+1,maxlevel,tab,verbose,file,maxlength)
+                    print(' '*tab*(level+1)+attr+": ",end='',file=file)
+                    if attr in _always_ignored_names or (
+                            level+1<maxlevel
+                            and (verbose or type(value) not in BASIC_TYPES)
+                            and not isfunc(value)
+                            and not isinstance(value,types.ModuleType)):
+                        describe(value,level+1,maxlevel,tab,verbose,file,maxlength,ignore_funcs)
                     else:
                         print(shortrepr(value,maxlength),file=file)
         if isinstance(obj, list):
@@ -107,14 +111,14 @@ file: A file-like object for printing output.
             print("List items of the object:",file=file)
             for i,item in enumerate(obj):
                 print(' '*tab*(level+1)+"[%d]: "%i,end='',file=file)
-                describe(item,level+1,maxlevel,tab,verbose,file,maxlength)
+                describe(item,level+1,maxlevel,tab,verbose,file,maxlength,ignore_funcs)
         if isinstance(obj, dict):
             print("\n"+' '*tab*(level+1),end='',file=file)
             print("Dictionary items of the object:",file=file)
             for key in obj.keys():
                 print(' '*tab*(level+1)+"[%s]: "%repr(key),end='',file=file) # %s：key可能是元组
                 try:
-                    describe(obj[key],level+1,maxlevel,tab,verbose,file,maxlength)
+                    describe(obj[key],level+1,maxlevel,tab,verbose,file,maxlength,ignore_funcs)
                 except KeyError:
                     print("<KeyError!>",file=file)
 
@@ -140,7 +144,8 @@ try:
                     "setrefcount","list_in","getrefcount_nogil","setrefcount_nogil",
                     "get_type_flag","set_type_flag","set_type_base","set_type_bases",
                     "set_type_mro","get_type_subclasses","set_type_subclasses",
-                    "set_type_subclasses_by_cls","get_string_intern_dict"])
+                    "set_type_subclasses_by_cls","get_string_intern_dict",
+                    "redirect_function"])
 except Exception:warn("Failed to import pyobject.pyobj_extension.")
 try:
     from pyobject.objproxy import ObjChain,ProxiedObj,unproxy_obj
